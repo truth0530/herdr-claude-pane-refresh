@@ -7,13 +7,17 @@ Find Claude Code panes still showing **Auto-update failed** after the underlying
 Use Python 3.10+ with Herdr 0.9.5 and Claude Code. There are no Python dependencies. Clone this repository and run the tool from a controlling pane in the local Herdr session. Apply mode currently supports macOS and Linux, a default Claude configuration directory, and an ordinary zsh or bash shell.
 
 ~~~sh
-git clone https://github.com/OWNER/herdr-claude-pane-refresh.git
+git clone https://github.com/truth0530/herdr-claude-pane-refresh.git
 cd herdr-claude-pane-refresh
 
 python3 pane_refresh.py                          # read-only preview
 python3 pane_refresh.py --apply --pane wA:p1      # one reviewed pane
 python3 pane_refresh.py --apply --exclude wA:p2 --last wA:p3
 ~~~
+
+![Illustrated Herdr demo. Preview highlights one eligible Claude pane, then a scoped apply resumes the same conversation and clears the warning.](docs/pane-refresh-demo.gif)
+
+The demo uses sample panes. It shows the preview followed by a scoped apply.
 
 Replace the example coordinates with values from the preview. Repeat --pane, --exclude, or --last to select multiple panes. An unscoped --apply acts on the current preview's candidates. The tool reports protected command and messaging panes immediately before processing them at the end. Use --exclude to keep a pane out of a run.
 
@@ -48,4 +52,8 @@ Two approved non-critical Claude panes were refreshed in a live test on macOS wi
 
 Herdr reported IDs for all 11 inspected Codex panes and the one inspected Antigravity CLI pane. The installed CLIs expose codex resume SESSION_ID and agy --conversation SESSION_ID. Resume was not exercised for either agent. Apply remains limited to Claude because the warning, exit behavior and transcript guards are Claude-specific.
 
-MIT license. See [LICENSE](LICENSE). A portable agent skill is included under [skills/](skills/herdr-claude-pane-refresh/SKILL.md).
+## Agent skills
+
+Use the [workspace operations skill](skills/herdr-workspace-operations/SKILL.md) for guided Claude model switching, workspace and pane naming, and guarded session resume. Install it by copying the full skill folder into your agent's skill directory, such as `~/.agents/skills/` or `~/.claude/skills/`. The Python CLI automates the Claude update warning workflow. The [refresh-only skill](skills/herdr-claude-pane-refresh/SKILL.md) documents that workflow separately.
+
+MIT license. See [LICENSE](LICENSE).

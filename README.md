@@ -1,10 +1,10 @@
-# Herdr Claude Pane Refresh
+# herdr Claude Pane Refresh
 
 Find Claude Code panes still showing **Auto-update failed** after the underlying update issue has been resolved. Preview the fleet in one command. An explicit apply request gracefully exits eligible panes and resumes their exact conversations in the same working folders, one pane at a time.
 
 ## Install and use
 
-Use Python 3.10+ with Herdr 0.9.5 and Claude Code. There are no Python dependencies. Clone this repository and run the tool from a controlling pane in the local Herdr session. Apply mode currently supports macOS and Linux, a default Claude configuration directory, and an ordinary zsh or bash shell.
+Use Python 3.10+ with herdr 0.9.5 and Claude Code. There are no Python dependencies. Clone this repository and run the tool from a controlling pane in the local herdr session. Apply mode currently supports macOS and Linux, a default Claude configuration directory, and an ordinary zsh or bash shell.
 
 ~~~sh
 git clone https://github.com/truth0530/herdr-claude-pane-refresh.git
@@ -15,9 +15,9 @@ python3 pane_refresh.py --apply --pane wA:p1      # one reviewed pane
 python3 pane_refresh.py --apply --exclude wA:p2 --last wA:p3
 ~~~
 
-![Illustrated Herdr demo. Preview highlights one eligible Claude pane, then a scoped apply resumes the same conversation and clears the warning.](docs/pane-refresh-demo.gif)
+![Illustrated herdr demo. A restart request clears warnings in eligible Claude panes while the active pane stays on its task.](docs/pane-refresh-demo.gif)
 
-The demo uses sample panes. It shows the preview followed by a scoped apply.
+The GIF uses sample panes to illustrate the agent workflow. The commands above run the standalone CLI.
 
 Replace the example coordinates with values from the preview. Repeat --pane, --exclude, or --last to select multiple panes. An unscoped --apply acts on the current preview's candidates. The tool reports protected command and messaging panes immediately before processing them at the end. Use --exclude to keep a pane out of a run.
 
@@ -28,10 +28,10 @@ The preview reports total Claude panes, working panes, visible warnings, clear f
 - It reads visible screens in a bounded pool of eight workers. Pane and terminal IDs drive selection, regardless of labels, tabs or workspaces. Conversation text alone cannot match the footer. A scrolled-up screen is classified as unknown.
 - It skips the controlling pane, focused panes, visible drafts, working or blocked agents and ambiguous launches. Apply rechecks the exact terminal, session ID, title, working folder and foreground process before sending /exit.
 - The same UUID must identify a unique local transcript. Its project folder, recorded title and working-folder history must agree with the pane. A tool's last working directory can differ from the launch folder, so the last JSONL record alone is insufficient. An unreadable or changing transcript is a reason to skip.
-- Herdr queues /exit and Enter together. Before resuming, the tool checks for the same shell, an empty prompt and Claude's exit receipt with the exact resume ID. It verifies the resumed ID and visible footer before moving to the next pane. Apply runs use a per-user advisory lock.
+- herdr queues /exit and Enter together. Before resuming, the tool checks for the same shell, an empty prompt and Claude's exit receipt with the exact resume ID. It verifies the resumed ID and visible footer before moving to the next pane. Apply runs use a per-user advisory lock.
 - The tool writes no update or user settings and does not remove update records. A persisted update failure blocks apply. It also skips custom Claude flags, unsupported shells and ambiguous foreground-group processes.
 
-The parallel read phase is inexpensive. Serial resume limits the interruption to one pane and makes it possible to verify the shell and the resumed conversation before the next exit. A whole-server restart and parallel pane exits have a wider failure scope. Herdr does not provide an atomic focus-and-input check, so avoid typing in panes included in an apply run. A check can miss a focus change that happens immediately before input is sent.
+The parallel read phase is inexpensive. Serial resume limits the interruption to one pane and makes it possible to verify the shell and the resumed conversation before the next exit. A whole-server restart and parallel pane exits have a wider failure scope. herdr does not provide an atomic focus-and-input check, so avoid typing in panes included in an apply run. A check can miss a focus change that happens immediately before input is sent.
 
 ## Recover after a failure
 
@@ -44,13 +44,13 @@ python3 -m unittest discover -s tests -v
 python3 tests/benchmark.py
 ~~~
 
-The read-only live test scanned 21 Claude panes across a Herdr layout with 47 panes and 21 tabs in 0.031 s. Repeated read calls against the existing panes took a median of 0.055 s for 50 calls and 0.113 s for 100. These repeats measure CLI read throughput on the existing layout.
+The read-only live test scanned 21 Claude panes across a herdr layout with 47 panes and 21 tabs in 0.031 s. Repeated read calls against the existing panes took a median of 0.055 s for 50 calls and 0.113 s for 100. These repeats measure CLI read throughput on the existing layout.
 
-The synthetic benchmark assigns duplicate labels to different pane and session IDs. It adds 12 ms of simulated latency per read and compares a few tabs with one tab per pane. Recorded medians with eight workers were about 0.10 s for 50 panes and 0.19 s for 100 panes. Serial reads were about 0.72 s and 1.44 s. This benchmark can run without Herdr and does not create real tabs.
+The synthetic benchmark assigns duplicate labels to different pane and session IDs. It adds 12 ms of simulated latency per read and compares a few tabs with one tab per pane. Recorded medians with eight workers were about 0.10 s for 50 panes and 0.19 s for 100 panes. Serial reads were about 0.72 s and 1.44 s. This benchmark can run without herdr and does not create real tabs.
 
 Two approved non-critical Claude panes were refreshed in a live test on macOS with zsh. Both retained their session IDs and cleared the warning. Tests exercise duplicate IDs and labels, unreadable transcripts, wrong folders, focus changes, pending input, stale scrollback, a wrong exit receipt, a wrong resumed ID and command-delivery uncertainty. After the live test, extra rechecks for scrolled panes, replaced terminals and partial shell commands were verified in the test harness and against read-only live inventory.
 
-Herdr reported IDs for all 11 inspected Codex panes and the one inspected Antigravity CLI pane. The installed CLIs expose codex resume SESSION_ID and agy --conversation SESSION_ID. Resume was not exercised for either agent. Apply remains limited to Claude because the warning, exit behavior and transcript guards are Claude-specific.
+herdr reported IDs for all 11 inspected Codex panes and the one inspected Antigravity CLI pane. The installed CLIs expose codex resume SESSION_ID and agy --conversation SESSION_ID. Resume was not exercised for either agent. Apply remains limited to Claude because the warning, exit behavior and transcript guards are Claude-specific.
 
 ## Agent skills
 

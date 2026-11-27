@@ -1,0 +1,264 @@
+import copy
+import json
+from pathlib import Path
+import re
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+from uuid import UUID
+
+from pane_refresh import Guard, inspect, refresh, scan
+
+
+SID = str(UUID(int=1001))
+OTHER = str(UUID(int=1002))
+FOOTER = "  ✘ Auto-update failed · Run claude doctor\n───────\n❯\n───────\n"
+CLEAR = "───────\n❯\n───────\n"
+
+
+def pane(pane_id="wA:p1", sid=SID, cwd="/tmp/example", **overrides):
+    return {
+        "pane_id": pane_id,
+        "tab_id": "wA:t1",
+        "label": "same pane name",
+        "terminal_id": f"test-{pane_id}",
+        "terminal_title_stripped": "Example conversation",
+        "agent": "claude",
+        "agent_status": "idle",
+        "agent_session": {"agent": "claude", "kind": "id", "value": sid},
+        "focused": False,
+        "scroll": {"offset_from_bottom": 0},
+        "foreground_cwd": str(cwd),
+        **overrides,
+    }
+
+
+class FakeHerdr:
+    def __init__(self, panes, delay=0):
+        self.data = {p["pane_id"]: p for p in panes}
+        self.delay = delay
+        self.calls = []
+        self.screens = {}
+        self.exit_prompt = "test example %"
+        self.exit_sid = None
+        self.resume_sid = None
+        self.warning_persists = False
+        self.launch_args = []
+        self.shell = "zsh"
+        self.on_get = None
+
+    def panes(self):
+        return copy.deepcopy(list(self.data.values()))
+
+    def pane(self, pane_id):
+        if self.on_get:
+            self.on_get(self.data[pane_id])
+        return copy.deepcopy(self.data[pane_id])
+
+    def processes(self, pane_id):
+        p = self.data[pane_id]
+        group = 100 if not p.get("agent") else 101
+        return {"shell_pid": 100, "foreground_process_group_id": group,
+                "foreground_processes": [
+                    {"pid": group, "argv": ["claude", *self.launch_args], "cwd": p["foreground_cwd"]},
+                ]}
+
+    def screen(self, pane_id, source="visible"):
+        time.sleep(self.delay)
+        data = self.screens.get(pane_id, FOOTER)
+        if isinstance(data, Exception):
+            raise data
+        return data
+
+    def shell_name(self, pid):
+        return self.shell
+
+    def run(self, pane_id, command):
+        self.calls.append((pane_id, command))
+        p = self.data[pane_id]
+        sid = p["agent_session"]["value"]
+        if command == "/exit":
+            p["agent"] = None
+            self.screens[pane_id] = f"Resume this session with:\nclaude --resume {self.exit_sid or sid}\n{self.exit_prompt}\n"
+        else:
+            p["agent"] = "claude"
+            p["agent_session"]["value"] = self.resume_sid or sid
+            self.screens[pane_id] = FOOTER if self.warning_persists else CLEAR
+
+
+class ScanTests(unittest.TestCase):
+    def test_footer_not_conversation_text(self):
+        p = pane()
+        h = FakeHerdr([p])
+        h.screens[p["pane_id"]] = "✘ Auto-update failed\nordinary explanation\ntext\ntext\n" + CLEAR
+        self.assertEqual(inspect(h, p).warning, "absent")
+
+    def test_busy_focus_and_draft_are_distinct(self):
+        for change in ({"agent_status": "working"}, {"agent_status": "blocked"}, {"focused": True}):
+            p = pane(**change)
+            self.assertFalse(inspect(FakeHerdr([p]), p).eligible)
+        p = pane()
+        h = FakeHerdr([p])
+        h.screens[p["pane_id"]] = FOOTER.replace("❯\n", "❯ pending user input\n")
+        self.assertFalse(inspect(h, p).eligible)
+        h.screens[p["pane_id"]] = FOOTER.replace("❯\n", "❯\n  wrapped draft\n")
+        self.assertFalse(inspect(h, p).eligible)
+
+    def test_unreadable_scrollback_is_unknown(self):
+        p = pane(scroll={"offset_from_bottom": 4})
+        h = FakeHerdr([p])
+        self.assertEqual(inspect(h, p).warning, "unknown")
+        p["scroll"]["offset_from_bottom"] = 0
+        h.screens[p["pane_id"]] = Guard("could not read")
+        self.assertEqual(inspect(h, p).warning, "unknown")
+
+    def test_same_names_across_one_hundred_tabs(self):
+        panes = [pane(f"wA:p{i}", str(UUID(int=i+1)), tab_id=f"wA:t{i}") for i in range(100)]
+        h = FakeHerdr(panes)
+        result = scan(h, caller="wA:p0", scope={"wA:p99"})
+        self.assertEqual(len(result), 100)
+        self.assertEqual([r.pane["pane_id"] for r in result if r.eligible], ["wA:p99"])
+        self.assertEqual(result[-1].pane["agent_session"]["value"], str(UUID(int=100)))
+        self.assertEqual(h.calls, [])
+
+    def test_alternate_agents_are_not_scanned(self):
+        panes = [pane(agent="codex"), pane("wA:p2", agent="agy")]
+        h = FakeHerdr(panes)
+        self.assertEqual(scan(h), [])
+        self.assertEqual(h.calls, [])
+
+
+class RefreshTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.config = Path(self.temp.name).resolve()
+        self.cwd = self.config / "Project's practice folder"
+        self.cwd.mkdir()
+        self.pane = pane(cwd=self.cwd)
+        self.herdr = FakeHerdr([self.pane])
+        project = re.sub(r"[^a-zA-Z0-9]", "-", str(self.cwd))
+        directory = self.config / "projects" / project
+        directory.mkdir(parents=True)
+        self.transcript = directory / f"{SID}.jsonl"
+        self.transcript.write_text(
+            json.dumps({"type": "ai-title", "aiTitle": "Example conversation"}) + "\n"
+            + json.dumps({"sessionId": SID, "cwd": str(self.cwd)}) + "\n"
+            + json.dumps({"sessionId": SID, "cwd": str(self.cwd/"child")}) + "\n",
+            encoding="utf-8",
+        )
+        self.reading = scan(self.herdr)[0]
+
+    def run_refresh(self):
+        return refresh(self.herdr, self.reading, self.config, timeout=0)
+
+    def test_success_verifies_same_id_and_quotes_path(self):
+        self.assertEqual(self.run_refresh()[0], "success")
+        self.assertEqual(self.herdr.calls[0][1], "/exit")
+        import shlex
+        command = shlex.split(self.herdr.calls[1][1])
+        self.assertEqual(command, ["cd", "--", str(self.cwd), "&&", "claude", "--resume", SID])
+
+    def test_focus_or_status_change_stops_before_exit(self):
+        for changed in ({"focused": True}, {"agent_status": "working"}):
+            self.herdr.data[self.pane["pane_id"]].update(changed)
+            with self.assertRaisesRegex(Guard, "final check"):
+                self.run_refresh()
+            self.assertEqual(self.herdr.calls, [])
+
+    def test_pane_replacement_after_initial_recheck(self):
+        calls = 0
+        def replace(p):
+            nonlocal calls
+            calls += 1
+            if calls >= 2:
+                p["terminal_id"] = "swapped"
+        self.herdr.on_get = replace
+        with self.assertRaisesRegex(Guard, "identity changed"):
+            self.run_refresh()
+        self.assertEqual(self.herdr.calls, [])
+
+    def test_duplicate_reference_prevents_exit(self):
+        self.herdr.data["wA:p2"] = pane("wA:p2", cwd=self.cwd)
+        with self.assertRaisesRegex(Guard, "duplicated"):
+            self.run_refresh()
+        self.assertEqual(self.herdr.calls, [])
+
+    def test_same_names_and_different_tabs_only_refresh_selected_pane(self):
+        other = pane("wA:p2", sid=OTHER, cwd=self.cwd, tab_id="wA:t2")
+        self.herdr.data[other["pane_id"]] = other
+        self.assertEqual(self.run_refresh()[0], "success")
+        self.assertEqual([ident for ident, _ in self.herdr.calls], ["wA:p1", "wA:p1"])
+        self.assertEqual(self.herdr.pane("wA:p2"), other)
+
+    def test_bad_transcript_title_stops_before_exit(self):
+        with self.transcript.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"customTitle": "Wrong conversation"}) + "\n")
+        with self.assertRaisesRegex(Guard, "title"):
+            self.run_refresh()
+        self.assertEqual(self.herdr.calls, [])
+
+    def test_transcript_in_wrong_project_is_rejected(self):
+        wrong_project = self.transcript.parent.with_name("wrong")
+        wrong_project.mkdir()
+        self.transcript.rename(wrong_project / self.transcript.name)
+        with self.assertRaisesRegex(Guard, "project directory"):
+            self.run_refresh()
+        self.assertEqual(self.herdr.calls, [])
+
+    def test_unreadable_transcript_prevents_exit(self):
+        with patch.object(Path, "open", side_effect=PermissionError):
+            with self.assertRaisesRegex(Guard, "could not be read safely"):
+                self.run_refresh()
+        self.assertEqual(self.herdr.calls, [])
+
+    def test_dispatch_error_does_not_retry(self):
+        with patch.object(self.herdr, "run", side_effect=Guard("simulated rejection")) as run:
+            status, detail = self.run_refresh()
+        self.assertEqual(status, "failed")
+        self.assertIn("delivery uncertain", detail)
+        run.assert_called_once_with(self.pane["pane_id"], "/exit")
+
+    def test_existing_update_failure_stops_before_exit(self):
+        record = self.config / ".last-update-result.json"
+        record.write_text('{"outcome":"failed","status":"install_failed"}', encoding="utf-8")
+        with self.assertRaisesRegex(Guard, "stored update failure"):
+            self.run_refresh()
+        self.assertTrue(record.exists())
+        self.assertEqual(self.herdr.calls, [])
+
+    def test_nondefault_launch_flags_and_shell_are_skipped(self):
+        self.herdr.launch_args = ["--model", "example"]
+        with self.assertRaisesRegex(Guard, "custom launcher"):
+            self.run_refresh()
+        self.herdr.launch_args = []
+        self.herdr.shell = "fish"
+        with self.assertRaisesRegex(Guard, "zsh"):
+            self.run_refresh()
+        self.assertEqual(self.herdr.calls, [])
+
+    def test_changed_shell_draft_is_not_submitted(self):
+        self.herdr.exit_prompt = "test example % echo $"
+        self.assertEqual(self.run_refresh()[0], "failed")
+        self.assertEqual([command for _, command in self.herdr.calls], ["/exit"])
+
+    def test_wrong_exit_receipt_is_not_resumed(self):
+        self.herdr.exit_sid = OTHER
+        self.assertEqual(self.run_refresh()[0], "failed")
+        self.assertEqual([command for _, command in self.herdr.calls], ["/exit"])
+
+    def test_wrong_session_after_launch_fails_without_retry(self):
+        self.herdr.resume_sid = OTHER
+        self.assertEqual(self.run_refresh()[0], "failed")
+        self.assertEqual(len(self.herdr.calls), 2)
+
+    def test_warning_after_resume_is_a_failure(self):
+        self.herdr.warning_persists = True
+        status, detail = self.run_refresh()
+        self.assertEqual(status, "failed")
+        self.assertIn("warning remains", detail)
+
+
+if __name__ == "__main__":
+    unittest.main()

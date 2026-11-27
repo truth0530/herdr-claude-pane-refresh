@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""Find stale Claude update warnings in Herdr and optionally resume the same sessions."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+from dataclasses import dataclass
+
+WARNING = re.compile(r"^\s*[✘✗×]\s*Auto-update failed(?:\b|$)")
+RULE = re.compile(r"^\s*[─━—]{3,}\s*$")
+PROMPT = re.compile(r"^\s*❯(?:\s|$)")
+SHELL_PROMPT = re.compile(r"^\s*[^%$❯]*[%$❯]\s*$")
+SESSION = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+READY = {"idle", "done"}
+PROTECTED_LABEL = re.compile(r"\b(command|coordination|kakao|katok)\b|지휘|커맨드|카톡|총괄", re.I)
+
+
+class Guard(Exception):
+    pass
+
+
+class Herdr:
+    def call(self, *args):
+        try:
+            return subprocess.run(
+                ("herdr", *args), check=True, capture_output=True, text=True, timeout=5,
+            ).stdout
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            # Raw command output can contain private terminal contents.
+            raise Guard(f"Herdr {' '.join(args[:2])} failed or timed out") from None
+
+    def result(self, *args):
+        try:
+            return json.loads(self.call(*args))["result"]
+        except (ValueError, KeyError, TypeError):
+            raise Guard("invalid Herdr JSON response") from None
+
+    def panes(self):
+        return self.result("pane", "list")["panes"]
+
+    def pane(self, pane_id):
+        return self.result("pane", "get", pane_id)["pane"]
+
+    def processes(self, pane_id):
+        return self.result("pane", "process-info", "--pane", pane_id)["process_info"]
+
+    def screen(self, pane_id, source="visible"):
+        options = ("--lines", "30") if source == "recent-unwrapped" else ()
+        return self.call("pane", "read", pane_id, "--source", source, "--format", "text", *options)
+
+    def run(self, pane_id, command):
+        self.call("pane", "run", pane_id, command)
+
+    def shell_name(self, pid):
+        if not isinstance(pid, int) or pid <= 0:
+            return ""
+        try:
+            result = subprocess.run(
+                ("ps", "-p", str(pid), "-o", "comm="), capture_output=True, text=True, timeout=3,
+            )
+            return Path(result.stdout.strip()).name.removeprefix("-") if result.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+
+def session_id(pane):
+    identity = pane.get("agent_session") or {}
+    value = identity.get("value")
+    if identity.get("agent") == "claude" and identity.get("kind") == "id" and isinstance(value, str):
+        return value if SESSION.fullmatch(value) else None
+    return None
+
+
+@dataclass
+class Reading:
+    pane: dict
+    warning: str
+    reason: str
+
+    @property
+    def eligible(self):
+        return self.reason == "candidate"
+
+
+def inspect(herdr, pane, caller=None, excluded=()):
+    pane_id = pane["pane_id"]
+    if (pane.get("scroll") or {}).get("offset_from_bottom") != 0:
+        return Reading(pane, "unknown", "live terminal footer not confirmed")
+    try:
+        lines = herdr.screen(pane_id).splitlines()
+    except Guard as error:
+        return Reading(pane, "unknown", str(error))
+    prompts = [i for i, line in enumerate(lines) if PROMPT.match(line)]
+    if not prompts or prompts[-1] < len(lines) - 9:
+        return Reading(pane, "unknown", "input footer not visible")
+    pos = prompts[-1]
+    framed = 0 < pos < len(lines) - 1 and RULE.fullmatch(lines[pos - 1])
+    if not framed:
+        return Reading(pane, "unknown", "unrecognized input frame")
+    found = any(WARNING.match(line) for line in lines[max(0, pos - 4):pos - 1])
+    if not found:
+        return Reading(pane, "absent", "no footer warning")
+    if pane.get("agent") != "claude" or pane.get("agent_status") not in READY:
+        return Reading(pane, "present", "Claude is not idle or done")
+    if pane.get("focused") is not False or pane_id == caller:
+        return Reading(pane, "present", "focused or controlling pane")
+    if pane_id in excluded:
+        return Reading(pane, "present", "excluded pane")
+    if lines[pos].strip() != "❯" or not RULE.fullmatch(lines[pos + 1]):
+        return Reading(pane, "present", "draft, modal or unrecognized prompt")
+    if session_id(pane) is None:
+        return Reading(pane, "present", "no verified Claude session reference")
+    return Reading(pane, "present", "candidate")
+
+
+def scan(herdr, caller=None, excluded=(), workers=8, scope=()):
+    panes = [p for p in herdr.panes() if p.get("agent") == "claude"]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        readings = list(pool.map(lambda p: inspect(herdr, p, caller, excluded), panes))
+    for row in readings:
+        if scope and row.eligible and row.pane["pane_id"] not in scope:
+            row.reason = "outside requested scope"
+    return readings
+
+
+def ensure_transcript(path, sid, cwd, title):
+    matches = [p for p in (path / "projects").glob(f"*/{sid}.jsonl")
+               if not p.is_symlink() and not p.parent.is_symlink() and p.is_file()]
+    if len(matches) != 1:
+        raise Guard("missing or ambiguous transcript")
+    transcript = matches[0]
+    project_key = re.sub(r"[^a-zA-Z0-9]", "-", str(cwd))
+    if transcript.parent.name != project_key:
+        raise Guard("transcript project directory does not match the pane")
+    try:
+        modified = transcript.stat().st_mtime_ns
+        title_seen = None
+        cwd_seen = False
+        with transcript.open(encoding="utf-8") as stream:
+            for line in stream:
+                item = json.loads(line)
+                for key in ("customTitle", "aiTitle", "sessionTitle", "title"):
+                    if isinstance(item.get(key), str):
+                        title_seen = item[key]
+                if item.get("sessionId") == sid and item.get("cwd") == str(cwd):
+                    cwd_seen = True
+        unchanged = transcript.stat().st_mtime_ns == modified
+    except (OSError, ValueError, TypeError, AttributeError):
+        raise Guard("transcript could not be read safely") from None
+    if not unchanged:
+        raise Guard("transcript changed during verification")
+    if not title or title_seen != title or not cwd_seen:
+        raise Guard("transcript title or working folder does not match")
+    return transcript, modified
+
+
+def guard_update_record(path):
+    record = path / ".last-update-result.json"
+    if record.exists() or record.is_symlink():
+        try:
+            data = json.loads(record.read_text(encoding="utf-8"))
+            if data.get("outcome") == "failed" or data.get("status") in {"failed", "install_failed"}:
+                raise Guard("a stored update failure is still present; diagnose it first")
+        except (OSError, ValueError, AttributeError):
+            raise Guard("stored update result could not be checked") from None
+
+
+def verify_process(info, sid, cwd):
+    shell_pid = info.get("shell_pid")
+    pgid = info.get("foreground_process_group_id")
+    items = info.get("foreground_processes", [])
+    main = [p for p in items if p.get("pid") == pgid]
+    if len(main) != 1 or pgid == shell_pid:
+        raise Guard("Claude does not own the foreground")
+    process = main[0]
+    argv = process.get("argv") or []
+    if (not argv or Path(argv[0]).name != "claude"
+            or (argv[0] != "claude" and not Path(argv[0]).is_absolute())
+            or argv[1:] not in ([], ["--resume", sid])
+            or not isinstance(process.get("cwd"), str)
+            or Path(process["cwd"]).resolve() != cwd):
+        raise Guard("custom launcher, flags or a different working folder")
+    # MCP servers may share the foreground process group. Any other child is
+    # ambiguous and may be work the lifecycle indicator did not see.
+    if any(p.get("pid") != pgid and Path(p.get("argv0", "")).name != "codebase-memory-mcp"
+           for p in items):
+        raise Guard("other foreground-group processes are present")
+    return shell_pid, pgid, argv[0]
+
+
+def wait_until(check, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        if check():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(min(0.2, timeout))
+
+
+def refresh(herdr, reading, config_dir, caller=None, timeout=20):
+    original = reading.pane
+    pane_id = original["pane_id"]
+    sid = session_id(original)
+    raw_cwd = original.get("foreground_cwd")
+    if (not sid or not original.get("terminal_id") or not isinstance(raw_cwd, str) or not Path(raw_cwd).is_absolute()
+            or any(ord(char) < 32 or ord(char) == 127 for char in raw_cwd)):
+        raise Guard("missing terminal identity, session ID or safe working folder")
+    cwd = Path(raw_cwd).resolve()
+    title = original.get("terminal_title_stripped")
+    guard_update_record(config_dir)
+    if not cwd.is_dir():
+        raise Guard("working folder no longer exists")
+    transcript, modified = ensure_transcript(config_dir, sid, cwd, title)
+    shell_pid, process_id, binary = verify_process(herdr.processes(pane_id), sid, cwd)
+    if herdr.shell_name(shell_pid) not in {"bash", "zsh"}:
+        raise Guard("only a confirmed bash or zsh shell is supported")
+    references = [p for p in herdr.panes() if session_id(p) == sid]
+    if len(references) != 1 or references[0]["pane_id"] != pane_id:
+        raise Guard("session is duplicated or moved")
+    def matches_identity(pane):
+        return (pane.get("terminal_id") == original.get("terminal_id")
+                and session_id(pane) == sid and pane.get("foreground_cwd") == raw_cwd
+                and pane.get("terminal_title_stripped") == title)
+
+    if not matches_identity(herdr.pane(pane_id)):
+        raise Guard("pane identity changed since preview")
+    if verify_process(herdr.processes(pane_id), sid, cwd)[:2] != (shell_pid, process_id):
+        raise Guard("foreground process changed since preview")
+    checked = inspect(herdr, herdr.pane(pane_id), caller)
+    if not checked.eligible or not matches_identity(checked.pane):
+        raise Guard(f"final check: {checked.reason if not checked.eligible else 'pane identity changed'}")
+    try:
+        if transcript.stat().st_mtime_ns != modified:
+            raise Guard("session file changed before exit")
+    except OSError:
+        raise Guard("session file disappeared before exit") from None
+
+    # The single Herdr call queues the slash command and Enter together.
+    # No second Enter is sent if delivery or action is uncertain.
+    try:
+        herdr.run(pane_id, "/exit")
+    except Guard as error:
+        return "failed", f"exit delivery uncertain: {error}"
+
+    def shell_ready():
+        pane = herdr.pane(pane_id)
+        if pane.get("terminal_id") != original.get("terminal_id"):
+            raise Guard("terminal identity changed")
+        if (pane.get("agent") or pane.get("focused") is not False
+                or (pane.get("scroll") or {}).get("offset_from_bottom") != 0):
+            return False
+        info = herdr.processes(pane_id)
+        if info.get("shell_pid") != shell_pid or info.get("foreground_process_group_id") != shell_pid:
+            return False
+        lines = [line for line in herdr.screen(pane_id, "recent-unwrapped").splitlines() if line.strip()]
+        if len(lines) < 3 or not SHELL_PROMPT.fullmatch(lines[-1]):
+            return False
+        # Require the exit receipt next to the new shell prompt, not an old
+        # resume command elsewhere in the terminal scrollback.
+        return (lines[-3].strip() == "Resume this session with:"
+                and lines[-2].strip() == f"claude --resume {sid}")
+
+    try:
+        if not wait_until(shell_ready, timeout):
+            return "failed", "exit sent; matching resume receipt and empty shell not confirmed"
+        if not shell_ready():
+            return "failed", "shell changed before resume"
+        command = f"cd -- {shlex.quote(str(cwd))} && {shlex.join([binary, '--resume', sid])}"
+        herdr.run(pane_id, command)
+
+        def resumed():
+            pane = herdr.pane(pane_id)
+            if pane.get("terminal_id") != original.get("terminal_id"):
+                raise Guard("terminal identity changed during resume")
+            return (session_id(pane) == sid and pane.get("foreground_cwd") == raw_cwd
+                    and pane.get("agent_status") in READY
+                    and inspect(herdr, pane, caller).warning != "unknown")
+
+        if not wait_until(resumed, timeout):
+            return "failed", "resume sent; same ready session could not be confirmed"
+        result = inspect(herdr, herdr.pane(pane_id), caller)
+        if result.warning != "absent":
+            return "failed", "same session resumed; update warning remains or is unreadable"
+        return "success", "same session resumed; warning absent"
+    except Guard as error:
+        return "failed", f"after exit: {error}"
+
+
+def show(readings, elapsed):
+    print(f"Claude panes {len(readings)} | working {sum(r.pane.get('agent_status') == 'working' for r in readings)}"
+          f" | warning {sum(r.warning == 'present' for r in readings)}"
+          f" | clear {sum(r.warning == 'absent' for r in readings)}"
+          f" | unknown {sum(r.warning == 'unknown' for r in readings)}"
+          f" | candidates {sum(r.eligible for r in readings)} | {elapsed:.3f} s", flush=True)
+    for row in readings:
+        print(f"{row.pane['pane_id']}\t{row.pane.get('agent_status', 'unknown')}\t{row.warning}\t{row.reason}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--apply", action="store_true", help="resume eligible panes after showing the preview")
+    parser.add_argument("--pane", action="append", default=[], help="limit apply to this pane; repeatable")
+    parser.add_argument("--exclude", action="append", default=[], help="skip this pane; repeatable")
+    parser.add_argument("--last", action="append", default=[], help="treat this pane as protected; repeatable")
+    args = parser.parse_args()
+    if os.environ.get("HERDR_ENV") != "1":
+        parser.error("run inside a local Herdr session")
+    if args.apply and sys.platform not in {"darwin", "linux"}:
+        parser.error("apply supports macOS and Linux")
+    if args.apply and os.environ.get("CLAUDE_CONFIG_DIR"):
+        parser.error("apply requires the default Claude configuration directory")
+    caller = os.environ.get("HERDR_PANE_ID")
+    if args.apply and not caller:
+        parser.error("cannot identify the controlling pane")
+    herdr = Herdr()
+    config_dir = Path.home() / ".claude"
+    try:
+        start = time.monotonic()
+        readings = scan(herdr, caller, args.exclude, scope=args.pane)
+        show(readings, time.monotonic() - start)
+        if not args.apply or not any(row.eligible for row in readings):
+            return 0
+        import fcntl
+        lock_path = config_dir / ".herdr-claude-pane-refresh.lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "r+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def protected(row):
+                return row.pane["pane_id"] in args.last or bool(PROTECTED_LABEL.search(row.pane.get("label") or ""))
+
+            failed = False
+            for row in sorted((row for row in readings if row.eligible), key=protected):
+                pane_id = row.pane["pane_id"]
+                if protected(row):
+                    print(f"{pane_id}: about to process protected pane", flush=True)
+                try:
+                    status, detail = refresh(herdr, row, config_dir, caller)
+                except Guard as error:
+                    status, detail = "skipped", str(error)
+                print(f"{pane_id}\t{status}\t{detail}", flush=True)
+                failed |= status == "failed"
+            return int(failed)
+    except BlockingIOError:
+        print("Another refresh is already running.", file=sys.stderr)
+        return 2
+    except (Guard, OSError) as error:
+        print(f"Refresh stopped: {error if isinstance(error, Guard) else 'local I/O failed'}.", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

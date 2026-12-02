@@ -8,13 +8,22 @@ import unittest
 from unittest.mock import patch
 from uuid import UUID
 
-from pane_refresh import Guard, inspect, refresh, scan
+from pane_refresh import Guard, Herdr, inspect, refresh, report_result, scan
 
 
 SID = str(UUID(int=1001))
 OTHER = str(UUID(int=1002))
-FOOTER = "  ✘ Auto-update failed · Run claude doctor\n───────\n❯\n───────\n"
-CLEAR = "───────\n❯\n───────\n"
+CONTROL = "  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+FRAME = "─" * 80 + "\n"
+CLEAR = FRAME + "❯\n" + FRAME + CONTROL
+FOOTER = "  ✘ Auto-update failed · Run claude doctor\n" + CLEAR
+BACKGROUND_EXIT = (
+    "Background work is running\n  The following will stop when you exit:\n"
+    + "  shell · test command\n" * 4
+    + "  ❯ 1. Exit and stop tasks\n"
+    "    2. Move to background and exit\n    3. Stay\n"
+    "  Enter to confirm · Esc to cancel\n"
+)
 
 
 def pane(pane_id="wA:p1", sid=SID, cwd="/tmp/example", **overrides):
@@ -47,6 +56,8 @@ class FakeHerdr:
         self.launch_args = []
         self.shell = "zsh"
         self.on_get = None
+        self.detached = set()
+        self.exit_dialog = False
 
     def panes(self):
         return copy.deepcopy(list(self.data.values()))
@@ -71,6 +82,9 @@ class FakeHerdr:
             raise data
         return data
 
+    def background_processes(self, info):
+        return self.detached.copy()
+
     def shell_name(self, pid):
         return self.shell
 
@@ -79,12 +93,22 @@ class FakeHerdr:
         p = self.data[pane_id]
         sid = p["agent_session"]["value"]
         if command == "/exit":
-            p["agent"] = None
-            self.screens[pane_id] = f"Resume this session with:\nclaude --resume {self.exit_sid or sid}\n{self.exit_prompt}\n"
+            if self.exit_dialog:
+                p["agent_status"] = "blocked"
+                self.detached = {202}
+                self.screens[pane_id] = BACKGROUND_EXIT
+            else:
+                p["agent"] = None
+                self.screens[pane_id] = f"Resume this session with:\nclaude --resume {self.exit_sid or sid}\n{self.exit_prompt}\n"
         else:
             p["agent"] = "claude"
             p["agent_session"]["value"] = self.resume_sid or sid
             self.screens[pane_id] = FOOTER if self.warning_persists else CLEAR
+
+    def send_escape(self, pane_id):
+        self.calls.append((pane_id, "Escape"))
+        self.data[pane_id]["agent_status"] = "idle"
+        self.screens[pane_id] = FOOTER
 
 
 class ScanTests(unittest.TestCase):
@@ -113,6 +137,32 @@ class ScanTests(unittest.TestCase):
         h.screens[p["pane_id"]] = Guard("could not read")
         self.assertEqual(inspect(h, p).warning, "unknown")
 
+    def test_idle_with_two_shells_is_excluded(self):
+        p = pane()
+        h = FakeHerdr([p])
+        h.screens[p["pane_id"]] = FOOTER.replace(CONTROL, "  ⏵⏵ auto mode on · 2 shells · ↓ to manage\n")
+        reading = inspect(h, p)
+        self.assertFalse(reading.eligible)
+        self.assertIn("background shells", reading.reason)
+
+    def test_unreadable_background_processes_exclude_pane(self):
+        p = pane()
+        h = FakeHerdr([p])
+        with patch.object(h, "background_processes", side_effect=Guard("unverified process tree")):
+            reading = inspect(h, p)
+        self.assertFalse(reading.eligible)
+        self.assertEqual(reading.reason, "unverified process tree")
+
+    def test_clipped_footer_is_excluded(self):
+        p = pane()
+        h = FakeHerdr([p])
+        for footer in ("", "  ⏵⏵ auto mode on · 2 shel…\n", "  ⏵⏵ " + "x" * 75 + "\n"):
+            with self.subTest(footer=footer):
+                h.screens[p["pane_id"]] = FOOTER.replace(CONTROL, footer)
+                reading = inspect(h, p)
+                self.assertFalse(reading.eligible)
+                self.assertIn("clipped", reading.reason)
+
     def test_same_names_across_one_hundred_tabs(self):
         panes = [pane(f"wA:p{i}", str(UUID(int=i+1)), tab_id=f"wA:t{i}") for i in range(100)]
         h = FakeHerdr(panes)
@@ -127,6 +177,21 @@ class ScanTests(unittest.TestCase):
         h = FakeHerdr(panes)
         self.assertEqual(scan(h), [])
         self.assertEqual(h.calls, [])
+
+
+class ProcessTreeTests(unittest.TestCase):
+    def test_separate_groups_at_any_depth_are_found(self):
+        rows = "100 1 100\n101 100 101\n102 101 101\n202 101 202\n203 202 202\n303 102 303\n400 100 400\n"
+        with patch("pane_refresh.subprocess.run") as ps:
+            ps.return_value.stdout = rows
+            self.assertEqual(Herdr().background_processes({"foreground_process_group_id": 101}),
+                             {202, 203, 303})
+
+    def test_missing_foreground_process_is_unverified(self):
+        with patch("pane_refresh.subprocess.run") as ps:
+            ps.return_value.stdout = "100 1 100\n"
+            with self.assertRaisesRegex(Guard, "background process tree"):
+                Herdr().background_processes({"foreground_process_group_id": 101})
 
 
 class RefreshTests(unittest.TestCase):
@@ -166,6 +231,59 @@ class RefreshTests(unittest.TestCase):
             with self.assertRaisesRegex(Guard, "final check"):
                 self.run_refresh()
             self.assertEqual(self.herdr.calls, [])
+
+    def test_separate_group_child_stops_before_exit(self):
+        self.herdr.detached = {202}
+        reading = inspect(self.herdr, self.pane)
+        self.assertFalse(reading.eligible)
+        with self.assertRaisesRegex(Guard, "separate process groups"):
+            self.run_refresh()
+        self.assertEqual(self.herdr.calls, [])
+
+    def test_new_work_after_status_is_detected_in_final_check(self):
+        checks = iter((False, True))
+
+        def job_starts(p):
+            if next(checks, True):
+                self.herdr.screens[p["pane_id"]] = FOOTER.replace(CONTROL, "  ⏵⏵ auto mode on · 1 shell\n")
+
+        self.herdr.on_get = job_starts
+        with self.assertRaisesRegex(Guard, "final check: Claude footer reports background shells"):
+            self.run_refresh()
+        self.assertEqual(self.herdr.calls, [])
+
+    def test_background_exit_dialog_is_cancelled_and_processes_are_verified(self):
+        self.herdr.exit_dialog = True
+        status, detail = self.run_refresh()
+        self.assertEqual(status, "cancelled")
+        self.assertIn("original Claude and observed background processes verified", detail)
+        self.assertEqual([command for _, command in self.herdr.calls], ["/exit", "Escape"])
+        self.assertEqual(self.herdr.detached, {202})
+
+    def test_background_exit_dialog_is_left_to_user_if_focus_changes(self):
+        self.herdr.exit_dialog = True
+
+        def take_focus(p):
+            if p["agent_status"] == "blocked":
+                p["focused"] = True
+
+        self.herdr.on_get = take_focus
+        status, _ = self.run_refresh()
+        self.assertEqual(status, "failed")
+        self.assertEqual([command for _, command in self.herdr.calls], ["/exit"])
+
+    def test_escape_without_background_process_survival_is_unverified(self):
+        self.herdr.exit_dialog = True
+        escape = self.herdr.send_escape
+
+        def lose_child(pane_id):
+            escape(pane_id)
+            self.herdr.detached.clear()
+
+        with patch.object(self.herdr, "send_escape", side_effect=lose_child):
+            status, detail = self.run_refresh()
+        self.assertEqual(status, "failed")
+        self.assertIn("survival could not be verified", detail)
 
     def test_pane_replacement_after_initial_recheck(self):
         calls = 0
@@ -258,6 +376,18 @@ class RefreshTests(unittest.TestCase):
         status, detail = self.run_refresh()
         self.assertEqual(status, "failed")
         self.assertIn("warning remains", detail)
+
+
+class ReportTests(unittest.TestCase):
+    def test_stage_labels_distinguish_skip_cancel_and_resume(self):
+        for status, label in (
+            ("skipped", "종료 전 제외"),
+            ("cancelled", "종료 요청 후 취소"),
+            ("success", "재개 검증 완료"),
+        ):
+            with self.subTest(status=status), patch("builtins.print") as output:
+                report_result("wA:p1", status, "details")
+                output.assert_called_once_with(f"wA:p1\t{status}\tdetails\t{label}", flush=True)
 
 
 if __name__ == "__main__":

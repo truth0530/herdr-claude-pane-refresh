@@ -16,13 +16,27 @@ from dataclasses import dataclass
 WARNING = re.compile(r"^\s*[✘✗×]\s*Auto-update failed(?:\b|$)")
 RULE = re.compile(r"^\s*[─━—]{3,}\s*$")
 PROMPT = re.compile(r"^\s*❯(?:\s|$)")
+CONTROL_LINE = re.compile(r"^\s*(?:⏵⏵\s|\? for shortcuts)")
+SHELL_COUNT = re.compile(r"\b[1-9]\d*\s+shells?\b", re.I)
+EXIT_DIALOG = ("Background work is running", "Exit and stop tasks",
+               "Move to background and exit", "Esc to cancel")
 SHELL_PROMPT = re.compile(r"^\s*[^%$❯]*[%$❯]\s*$")
 SESSION = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 READY = {"idle", "done"}
 PROTECTED_LABEL = re.compile(r"\b(command|coordination|kakao|katok)\b|지휘|커맨드|카톡|총괄", re.I)
+RESULT_LABELS = {
+    "skipped": "종료 전 제외",
+    "cancelled": "종료 요청 후 취소",
+    "success": "재개 검증 완료",
+    "failed": "확인 필요",
+}
 
 
 class Guard(Exception):
+    pass
+
+
+class BackgroundExitDialog(Exception):
     pass
 
 
@@ -51,12 +65,49 @@ class Herdr:
     def processes(self, pane_id):
         return self.result("pane", "process-info", "--pane", pane_id)["process_info"]
 
+    def background_processes(self, info):
+        group = info.get("foreground_process_group_id")
+        if not isinstance(group, int) or group <= 0:
+            raise Guard("foreground process group could not be verified")
+        try:
+            output = subprocess.run(
+                ("ps", "-ax", "-o", "pid=,ppid=,pgid="),
+                check=True, capture_output=True, text=True, timeout=3,
+            ).stdout
+            by_parent = {}
+            root_found = False
+            for line in output.splitlines():
+                pid, parent, pgid = map(int, line.split())
+                by_parent.setdefault(parent, []).append((pid, pgid))
+                if pid == group and pgid == group:
+                    root_found = True
+            if not root_found:
+                raise ValueError("foreground process missing")
+        except (OSError, subprocess.SubprocessError, ValueError):
+            raise Guard("background process tree could not be verified") from None
+
+        detached = set()
+        seen = {group}
+        pending = [group]
+        while pending:
+            for pid, pgid in by_parent.get(pending.pop(), ()):
+                if pid in seen:
+                    continue
+                seen.add(pid)
+                if pgid != group:
+                    detached.add(pid)
+                pending.append(pid)
+        return detached
+
     def screen(self, pane_id, source="visible"):
         options = ("--lines", "30") if source == "recent-unwrapped" else ()
         return self.call("pane", "read", pane_id, "--source", source, "--format", "text", *options)
 
     def run(self, pane_id, command):
         self.call("pane", "run", pane_id, command)
+
+    def send_escape(self, pane_id):
+        self.call("pane", "send-keys", pane_id, "Escape")
 
     def shell_name(self, pid):
         if not isinstance(pid, int) or pid <= 0:
@@ -117,6 +168,19 @@ def inspect(herdr, pane, caller=None, excluded=()):
         return Reading(pane, "present", "draft, modal or unrecognized prompt")
     if session_id(pane) is None:
         return Reading(pane, "present", "no verified Claude session reference")
+    controls = lines[pos + 2:]
+    if any(SHELL_COUNT.search(line) for line in controls):
+        return Reading(pane, "present", "Claude footer reports background shells")
+    visible_controls = [line for line in controls if CONTROL_LINE.match(line)]
+    width = len(lines[pos + 1].strip())
+    if not visible_controls or any("…" in line or "..." in line or len(line.rstrip()) >= width
+                                   for line in visible_controls):
+        return Reading(pane, "present", "background work footer is clipped or unrecognized")
+    try:
+        if herdr.background_processes(herdr.processes(pane_id)):
+            return Reading(pane, "present", "children in separate process groups are present")
+    except Guard as error:
+        return Reading(pane, "present", str(error))
     return Reading(pane, "present", "candidate")
 
 
@@ -250,10 +314,24 @@ def refresh(herdr, reading, config_dir, caller=None, timeout=20):
     except Guard as error:
         return "failed", f"exit delivery uncertain: {error}"
 
+    def is_original_claude(info):
+        return (info.get("shell_pid") == shell_pid
+                and info.get("foreground_process_group_id") == process_id
+                and any(p.get("pid") == process_id for p in info.get("foreground_processes", [])))
+
+    def has_exit_dialog():
+        lines = [line.strip() for line in herdr.screen(pane_id).splitlines() if line.strip()]
+        if EXIT_DIALOG[0] not in lines or not lines[-1].endswith("Esc to cancel"):
+            return False
+        dialog = "\n".join(lines[lines.index(EXIT_DIALOG[0]):])
+        return all(marker in dialog for marker in EXIT_DIALOG)
+
     def shell_ready():
         pane = herdr.pane(pane_id)
         if pane.get("terminal_id") != original.get("terminal_id"):
             raise Guard("terminal identity changed")
+        if pane.get("agent") == "claude" and has_exit_dialog():
+            raise BackgroundExitDialog
         if (pane.get("agent") or pane.get("focused") is not False
                 or (pane.get("scroll") or {}).get("offset_from_bottom") != 0):
             return False
@@ -290,6 +368,36 @@ def refresh(herdr, reading, config_dir, caller=None, timeout=20):
         if result.warning != "absent":
             return "failed", "same session resumed; update warning remains or is unreadable"
         return "success", "same session resumed; warning absent"
+    except BackgroundExitDialog:
+        try:
+            pane = herdr.pane(pane_id)
+            info = herdr.processes(pane_id)
+            if (not matches_identity(pane) or pane.get("focused") is not False
+                    or (pane.get("scroll") or {}).get("offset_from_bottom") != 0
+                    or not is_original_claude(info) or not has_exit_dialog()):
+                return "failed", "background exit dialog could not be safely cancelled"
+            try:
+                jobs = herdr.background_processes(info)
+            except Guard:
+                jobs = None
+            herdr.send_escape(pane_id)
+
+            def cancellation_verified():
+                pane = herdr.pane(pane_id)
+                info = herdr.processes(pane_id)
+                return (matches_identity(pane) and is_original_claude(info)
+                        and pane.get("agent_status") != "blocked"
+                        and (pane.get("scroll") or {}).get("offset_from_bottom") == 0
+                        and not has_exit_dialog()
+                        and (jobs is None or jobs <= herdr.background_processes(info)))
+
+            if wait_until(cancellation_verified, timeout):
+                detail = ("original Claude verified; background processes unconfirmed" if not jobs
+                          else "original Claude and observed background processes verified")
+                return "cancelled", detail
+            return "failed", "Escape sent; original process survival could not be verified"
+        except Guard as error:
+            return "failed", f"background exit cancellation unconfirmed: {error}"
     except Guard as error:
         return "failed", f"after exit: {error}"
 
@@ -302,6 +410,10 @@ def show(readings, elapsed):
           f" | candidates {sum(r.eligible for r in readings)} | {elapsed:.3f} s", flush=True)
     for row in readings:
         print(f"{row.pane['pane_id']}\t{row.pane.get('agent_status', 'unknown')}\t{row.warning}\t{row.reason}", flush=True)
+
+
+def report_result(pane_id, status, detail):
+    print(f"{pane_id}\t{status}\t{detail}\t{RESULT_LABELS[status]}", flush=True)
 
 
 def main():
@@ -326,7 +438,13 @@ def main():
         start = time.monotonic()
         readings = scan(herdr, caller, args.exclude, scope=args.pane)
         show(readings, time.monotonic() - start)
-        if not args.apply or not any(row.eligible for row in readings):
+        if not args.apply:
+            return 0
+        for row in readings:
+            pane_id = row.pane["pane_id"]
+            if not row.eligible and row.warning != "absent" and (not args.pane or pane_id in args.pane):
+                report_result(pane_id, "skipped", row.reason)
+        if not any(row.eligible for row in readings):
             return 0
         import fcntl
         lock_path = config_dir / ".herdr-claude-pane-refresh.lock"
@@ -346,7 +464,7 @@ def main():
                     status, detail = refresh(herdr, row, config_dir, caller)
                 except Guard as error:
                     status, detail = "skipped", str(error)
-                print(f"{pane_id}\t{status}\t{detail}", flush=True)
+                report_result(pane_id, status, detail)
                 failed |= status == "failed"
             return int(failed)
     except BlockingIOError:

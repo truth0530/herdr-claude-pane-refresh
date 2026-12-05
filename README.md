@@ -1,5 +1,7 @@
 # herdr Claude Pane Refresh
 
+> For Claude Code builds that support `/restart`, sending `/restart` to an idle pane is the simpler update path. See the [agent update notes](skills/herdr-workspace-operations/references/agent-update.md). This CLI covers the `/exit` and resume fallback.
+
 Find Claude Code panes showing **Auto-update failed** or an installed update awaiting restart. The restart notice can read **Update installed · Restart to update** or **Update installed · /restart to apply**. Preview all panes in one command. Once the installation is healthy, an explicit apply request exits eligible panes and resumes their exact conversations in the same working folders, one pane at a time.
 
 ## Install and use
@@ -50,7 +52,14 @@ The synthetic benchmark assigns duplicate labels to different pane and session I
 
 Two approved non-critical Claude panes were refreshed in a live test on macOS with zsh. Both retained their session IDs and cleared the warning. Tests exercise duplicate IDs and labels, unreadable transcripts, wrong folders, focus changes, pending input, stale scrollback, a wrong exit receipt, a wrong resumed ID and command-delivery uncertainty. After the live test, extra rechecks for scrolled panes, replaced terminals and partial shell commands were verified in the test harness and against read-only live inventory.
 
-herdr reported IDs for all 11 inspected Codex panes and the one inspected Antigravity CLI pane. The installed CLIs expose codex resume SESSION_ID and agy --conversation SESSION_ID. Resume was not exercised for either agent. Apply remains limited to Claude because the warning, exit behavior and transcript guards are Claude-specific.
+A fleet-wide run on 2026-12-06 covered every pane on a macOS Herdr server (Claude 43, Codex 25, Antigravity CLI 4) and a remote Windows machine. Each pane was handled one at a time.
+
+- Claude versions with `/restart` updated in place. The PID, session and launch flags stayed the same, at about 3 seconds per pane.
+- Older Claude builds and the Windows panes used `/exit` and then the exact resume command Claude printed.
+- Codex panes resumed with `codex resume <ID>` plus their original flags.
+- Antigravity CLI panes resumed with `agy --conversation=<ID>`.
+
+The [agent update notes](skills/herdr-workspace-operations/references/agent-update.md) record the procedure, timings and skip rules. `pane_refresh.py` still automates only the Claude `/exit` and resume path.
 
 ## Agent skills
 

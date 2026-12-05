@@ -6,6 +6,8 @@ license: MIT
 
 For Codex panes, follow [Codex pane maintenance](references/codex-pane-maintenance.md).
 
+To update every pane, follow [agent update notes](../herdr-workspace-operations/references/agent-update.md). Select panes by comparing the running version with the installed version. Send `/restart` to idle Claude panes whose version supports it. Use the steps below for older or Windows Claude panes, where `/restart` is unknown.
+
 For Claude panes, run `pane_refresh.py` from the repository checkout inside the same local Herdr session. Read the repository README for requirements and recovery steps.
 
 1. Run `python3 pane_refresh.py`. Report update failures and pending restarts separately, including unknown screens and excluded panes. The pending notice can say `Update installed · Restart to update` or `Update installed · /restart to apply`. Use `--pane` for a requested subset and `--exclude` for panes the user wants left alone.

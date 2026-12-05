@@ -1,6 +1,6 @@
 # herdr Claude Pane Refresh
 
-Find Claude Code panes still showing **Auto-update failed** after the underlying update issue has been resolved. Preview the fleet in one command. An explicit apply request gracefully exits eligible panes and resumes their exact conversations in the same working folders, one pane at a time.
+Find Claude Code panes showing **Auto-update failed** or an installed update awaiting restart. The restart notice can read **Update installed · Restart to update** or **Update installed · /restart to apply**. Preview all panes in one command. Once the installation is healthy, an explicit apply request exits eligible panes and resumes their exact conversations in the same working folders, one pane at a time.
 
 ## Install and use
 
@@ -21,7 +21,7 @@ The GIF uses sample panes to illustrate the agent workflow. The commands above r
 
 Replace the example coordinates with values from the preview. Repeat --pane, --exclude, or --last to select multiple panes. An unscoped --apply acts on the current preview's candidates. The tool reports protected command and messaging panes immediately before processing them at the end. Use --exclude to keep a pane out of a run.
 
-The preview reports total Claude panes, working panes, visible warnings, clear footers, unreadable footers and candidates. Its per-pane rows show status and selection reasons. If a new session still shows the warning, run claude doctor and diagnose the update first.
+The preview reports update failures and pending restarts separately, alongside clear and unreadable footers. Each row shows the pane's activity, update notice and selection reason. If either update notice remains after resume, inspect the installation with `claude doctor`.
 
 ## What the tool verifies
 

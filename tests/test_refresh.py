@@ -17,6 +17,7 @@ CONTROL = "  ⏵⏵ auto mode on (shift+tab to cycle)\n"
 FRAME = "─" * 80 + "\n"
 CLEAR = FRAME + "❯\n" + FRAME + CONTROL
 FOOTER = "  ✘ Auto-update failed · Run claude doctor\n" + CLEAR
+RESTART_FOOTER = "  ✔ Update installed · Restart to update\n" + CLEAR
 BACKGROUND_EXIT = (
     "Background work is running\n  The following will stop when you exit:\n"
     + "  shell · test command\n" * 4
@@ -52,7 +53,7 @@ class FakeHerdr:
         self.exit_prompt = "test example %"
         self.exit_sid = None
         self.resume_sid = None
-        self.warning_persists = False
+        self.resumed_screen = CLEAR
         self.launch_args = []
         self.shell = "zsh"
         self.on_get = None
@@ -103,7 +104,7 @@ class FakeHerdr:
         else:
             p["agent"] = "claude"
             p["agent_session"]["value"] = self.resume_sid or sid
-            self.screens[pane_id] = FOOTER if self.warning_persists else CLEAR
+            self.screens[pane_id] = self.resumed_screen
 
     def send_escape(self, pane_id):
         self.calls.append((pane_id, "Escape"))
@@ -117,6 +118,29 @@ class ScanTests(unittest.TestCase):
         h = FakeHerdr([p])
         h.screens[p["pane_id"]] = "✘ Auto-update failed\nordinary explanation\ntext\ntext\n" + CLEAR
         self.assertEqual(inspect(h, p).warning, "absent")
+
+    def test_restart_pending_footer_with_optional_status_prefix(self):
+        p = pane()
+        h = FakeHerdr([p])
+        for message in ("Update installed · Restart to update", "Update installed · /restart to apply",
+                        "Update installed · /re…", "Update installed · Res…", "Update installed…"):
+            with self.subTest(message=message):
+                h.screens[p["pane_id"]] = "  new task? /clear to save 12… · ✔ " + message + "\n" + CLEAR
+                row = inspect(h, p)
+                self.assertEqual(row.warning, "restart-pending")
+                self.assertTrue(row.eligible)
+        h.screens[p["pane_id"]] = "  ✔ Update installed a long time ago…\n" + CLEAR
+        self.assertEqual(inspect(h, p).warning, "absent")
+        h.screens[p["pane_id"]] = RESTART_FOOTER.splitlines()[0] + "\nordinary output\n" * 4 + CLEAR
+        self.assertEqual(inspect(h, p).warning, "absent")
+
+    def test_restart_pending_does_not_allow_a_draft(self):
+        p = pane()
+        h = FakeHerdr([p])
+        h.screens[p["pane_id"]] = RESTART_FOOTER.replace("❯\n", "❯ pending user input\n")
+        row = inspect(h, p)
+        self.assertEqual(row.warning, "restart-pending")
+        self.assertFalse(row.eligible)
 
     def test_busy_focus_and_draft_are_distinct(self):
         for change in ({"agent_status": "working"}, {"agent_status": "blocked"}, {"focused": True}):
@@ -162,6 +186,15 @@ class ScanTests(unittest.TestCase):
                 reading = inspect(h, p)
                 self.assertFalse(reading.eligible)
                 self.assertIn("clipped", reading.reason)
+
+    def test_visible_warning_is_counted_when_lower_input_frame_is_missing(self):
+        p = pane()
+        h = FakeHerdr([p])
+        h.screens[p["pane_id"]] = FOOTER.split("❯", 1)[0] + "❯\n"
+        reading = inspect(h, p)
+        self.assertEqual(reading.warning, "present")
+        self.assertFalse(reading.eligible)
+        self.assertIn("clipped", reading.reason)
 
     def test_same_names_across_one_hundred_tabs(self):
         panes = [pane(f"wA:p{i}", str(UUID(int=i+1)), tab_id=f"wA:t{i}") for i in range(100)]
@@ -371,11 +404,38 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(self.run_refresh()[0], "failed")
         self.assertEqual(len(self.herdr.calls), 2)
 
+    def test_settings_warning_is_reported_without_waiting_or_sending_input(self):
+        self.herdr.resumed_screen = (
+            "Settings Warning\npermissions.allow: Invalid permission rule\n"
+            "❯ 1. Continue\n  2. Fix with Claude\n  3. Exit and fix manually\n"
+            "Enter to confirm · Esc to cancel\n"
+        )
+        run = self.herdr.run
+
+        def show_warning(pane_id, command):
+            run(pane_id, command)
+            if command != "/exit":
+                self.herdr.data[pane_id]["agent_status"] = "blocked"
+
+        with patch.object(self.herdr, "run", side_effect=show_warning):
+            status, detail = self.run_refresh()
+        self.assertEqual(status, "failed")
+        self.assertIn("resume paused at a Claude settings warning", detail)
+        self.assertEqual(len(self.herdr.calls), 2)
+
     def test_warning_after_resume_is_a_failure(self):
-        self.herdr.warning_persists = True
+        self.herdr.resumed_screen = FOOTER
         status, detail = self.run_refresh()
         self.assertEqual(status, "failed")
         self.assertIn("warning remains", detail)
+
+    def test_restart_pending_after_resume_is_a_failure(self):
+        self.herdr.screens[self.pane["pane_id"]] = RESTART_FOOTER
+        self.reading = scan(self.herdr)[0]
+        self.herdr.resumed_screen = RESTART_FOOTER
+        status, detail = self.run_refresh()
+        self.assertEqual(status, "failed")
+        self.assertIn("pending restart", detail)
 
 
 class ReportTests(unittest.TestCase):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Find stale Claude update warnings in Herdr and optionally resume the same sessions."""
+"""Find Claude update notices in Herdr and optionally resume the same sessions."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -14,6 +14,8 @@ import time
 from dataclasses import dataclass
 
 WARNING = re.compile(r"^\s*[✘✗×]\s*Auto-update failed(?:\b|$)")
+RESTART_NOTICE = re.compile(r"(?:^\s*|·\s*)[✔✓]\s*(Update installed.*)$")
+RESTART_MESSAGES = ("Update installed · Restart to update", "Update installed · /restart to apply")
 RULE = re.compile(r"^\s*[─━—]{3,}\s*$")
 PROMPT = re.compile(r"^\s*❯(?:\s|$)")
 CONTROL_LINE = re.compile(r"^\s*(?:⏵⏵\s|\? for shortcuts)")
@@ -140,6 +142,17 @@ class Reading:
         return self.reason == "candidate"
 
 
+def restart_pending(line):
+    notice = RESTART_NOTICE.search(line)
+    if notice is None:
+        return False
+    message = notice[1].rstrip()
+    if message.endswith("…"):
+        # Claude clips the footer to fit narrow panes.
+        return any(text.startswith(message[:-1]) for text in RESTART_MESSAGES)
+    return message in RESTART_MESSAGES
+
+
 def inspect(herdr, pane, caller=None, excluded=()):
     pane_id = pane["pane_id"]
     if (pane.get("scroll") or {}).get("offset_from_bottom") != 0:
@@ -152,36 +165,43 @@ def inspect(herdr, pane, caller=None, excluded=()):
     if not prompts or prompts[-1] < len(lines) - 9:
         return Reading(pane, "unknown", "input footer not visible")
     pos = prompts[-1]
-    framed = 0 < pos < len(lines) - 1 and RULE.fullmatch(lines[pos - 1])
-    if not framed:
+    if pos == 0 or not RULE.fullmatch(lines[pos - 1]):
         return Reading(pane, "unknown", "unrecognized input frame")
-    found = any(WARNING.match(line) for line in lines[max(0, pos - 4):pos - 1])
-    if not found:
-        return Reading(pane, "absent", "no footer warning")
+    footer = lines[max(0, pos - 4):pos - 1]
+    if any(WARNING.match(line) for line in footer):
+        update_status = "present"
+    elif any(restart_pending(line) for line in footer):
+        update_status = "restart-pending"
+    else:
+        if pos + 1 == len(lines):
+            return Reading(pane, "unknown", "unrecognized input frame")
+        return Reading(pane, "absent", "no update notice")
     if pane.get("agent") != "claude" or pane.get("agent_status") not in READY:
-        return Reading(pane, "present", "Claude is not idle or done")
+        return Reading(pane, update_status, "Claude is not idle or done")
     if pane.get("focused") is not False or pane_id == caller:
-        return Reading(pane, "present", "focused or controlling pane")
+        return Reading(pane, update_status, "focused or controlling pane")
     if pane_id in excluded:
-        return Reading(pane, "present", "excluded pane")
+        return Reading(pane, update_status, "excluded pane")
+    if pos + 1 == len(lines):
+        return Reading(pane, update_status, "background work footer is clipped or unrecognized")
     if lines[pos].strip() != "❯" or not RULE.fullmatch(lines[pos + 1]):
-        return Reading(pane, "present", "draft, modal or unrecognized prompt")
+        return Reading(pane, update_status, "draft, modal or unrecognized prompt")
     if session_id(pane) is None:
-        return Reading(pane, "present", "no verified Claude session reference")
+        return Reading(pane, update_status, "no verified Claude session reference")
     controls = lines[pos + 2:]
     if any(SHELL_COUNT.search(line) for line in controls):
-        return Reading(pane, "present", "Claude footer reports background shells")
+        return Reading(pane, update_status, "Claude footer reports background shells")
     visible_controls = [line for line in controls if CONTROL_LINE.match(line)]
     width = len(lines[pos + 1].strip())
     if not visible_controls or any("…" in line or "..." in line or len(line.rstrip()) >= width
                                    for line in visible_controls):
-        return Reading(pane, "present", "background work footer is clipped or unrecognized")
+        return Reading(pane, update_status, "background work footer is clipped or unrecognized")
     try:
         if herdr.background_processes(herdr.processes(pane_id)):
-            return Reading(pane, "present", "children in separate process groups are present")
+            return Reading(pane, update_status, "children in separate process groups are present")
     except Guard as error:
-        return Reading(pane, "present", str(error))
-    return Reading(pane, "present", "candidate")
+        return Reading(pane, update_status, str(error))
+    return Reading(pane, update_status, "candidate")
 
 
 def scan(herdr, caller=None, excluded=(), workers=8, scope=()):
@@ -358,6 +378,11 @@ def refresh(herdr, reading, config_dir, caller=None, timeout=20):
             pane = herdr.pane(pane_id)
             if pane.get("terminal_id") != original.get("terminal_id"):
                 raise Guard("terminal identity changed during resume")
+            if pane.get("agent") == "claude" and pane.get("agent_status") == "blocked":
+                screen = herdr.screen(pane_id, "recent-unwrapped")
+                if ("Settings Warning" in screen and "Enter to confirm · Esc to cancel" in screen
+                        and "1. Continue" in screen and "3. Exit and fix manually" in screen):
+                    raise Guard("resume paused at a Claude settings warning")
             return (session_id(pane) == sid and pane.get("foreground_cwd") == raw_cwd
                     and pane.get("agent_status") in READY
                     and inspect(herdr, pane, caller).warning != "unknown")
@@ -365,6 +390,8 @@ def refresh(herdr, reading, config_dir, caller=None, timeout=20):
         if not wait_until(resumed, timeout):
             return "failed", "resume sent; same ready session could not be confirmed"
         result = inspect(herdr, herdr.pane(pane_id), caller)
+        if result.warning == "restart-pending":
+            return "failed", "same session resumed; update still pending restart"
         if result.warning != "absent":
             return "failed", "same session resumed; update warning remains or is unreadable"
         return "success", "same session resumed; warning absent"
@@ -405,6 +432,7 @@ def refresh(herdr, reading, config_dir, caller=None, timeout=20):
 def show(readings, elapsed):
     print(f"Claude panes {len(readings)} | working {sum(r.pane.get('agent_status') == 'working' for r in readings)}"
           f" | warning {sum(r.warning == 'present' for r in readings)}"
+          f" | restart pending {sum(r.warning == 'restart-pending' for r in readings)}"
           f" | clear {sum(r.warning == 'absent' for r in readings)}"
           f" | unknown {sum(r.warning == 'unknown' for r in readings)}"
           f" | candidates {sum(r.eligible for r in readings)} | {elapsed:.3f} s", flush=True)
@@ -466,6 +494,7 @@ def main():
                     status, detail = "skipped", str(error)
                 report_result(pane_id, status, detail)
                 failed |= status == "failed"
+            print(f"Batch elapsed {time.monotonic() - start:.2f} s", flush=True)
             return int(failed)
     except BlockingIOError:
         print("Another refresh is already running.", file=sys.stderr)

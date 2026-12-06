@@ -15,6 +15,7 @@ macOS 로컬 Herdr 서버 77펜(Claude 43, Codex 25, AGY 4, 셸·기타 5)과 �
 - `herdr pane run <펜> /restart`.
 - 실측: 같은 PID가 그대로 새 버전으로 바뀌었다(프로세스 `name` 2.1.334 → 2.1.337). `agent_session`과 실행 옵션도 유지됐다. 화면에는 `Successfully updated from <옛> to version <새>`가 찍힌다.
 - 펜당 2.5~3.9초. 33펜 성공, 실패 0.
+- 로컬 펜은 저장소의 `pane_refresh.py`로 자동화할 수 있다. 미리보기 `python3 pane_refresh.py`가 버전을 비교하고, `--apply`는 `/restart`를 기본으로 보낸다. `/restart`를 모르는 옛 빌드는 `--method exit`로 다시 돌린다.
 - 판정: 1초 간격으로 최대 30초 동안 `process-info`의 Claude `name`이 설치 버전이 됐는지 본다. 그다음 세션 ID 동일과 빈 입력창 `❯`를 확인한다.
 
 ### 재시작 뒤 설정 경고 창

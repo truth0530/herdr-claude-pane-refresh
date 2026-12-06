@@ -1,12 +1,12 @@
 # herdr Claude Pane Refresh
 
-> For Claude Code builds that support `/restart`, sending `/restart` to an idle pane is the simpler update path. See the [agent update notes](skills/herdr-workspace-operations/references/agent-update.md). This CLI covers the `/exit` and resume fallback.
+> Apply now sends `/restart` by default. Claude updates in place and keeps the process, session and launch flags. Use `--method exit` for older builds that answer `Unknown command: /restart`. For Codex and Antigravity CLI panes, see the [agent update notes](skills/herdr-workspace-operations/references/agent-update.md).
 
-Find Claude Code panes showing **Auto-update failed** or an installed update awaiting restart. The restart notice can read **Update installed · Restart to update** or **Update installed · /restart to apply**. Preview all panes in one command. Once the installation is healthy, an explicit apply request exits eligible panes and resumes their exact conversations in the same working folders, one pane at a time.
+Find Claude Code panes that run an older version than the one installed, show **Auto-update failed**, or show an installed update awaiting restart. The restart notice can read **Update installed · Restart to update** or **Update installed · /restart to apply**. Preview all panes in one command. Once the installation is healthy, an explicit apply request restarts eligible panes in place, one pane at a time. The `exit` method instead exits each pane and resumes its exact conversation in the same working folder.
 
 ## Install and use
 
-Use Python 3.10+ with herdr 0.9.5 and Claude Code. There are no Python dependencies. Clone this repository and run the tool from a controlling pane in the local herdr session. Apply mode currently supports macOS and Linux, a default Claude configuration directory, and an ordinary zsh or bash shell.
+Use Python 3.10+ with herdr 0.9.5 and Claude Code. There are no Python dependencies. Clone this repository and run the tool from a controlling pane in the local herdr session. Apply mode currently supports macOS and Linux. The `exit` method also needs a default Claude configuration directory and an ordinary zsh or bash shell.
 
 ~~~sh
 git clone https://github.com/truth0530/herdr-claude-pane-refresh.git
@@ -15,6 +15,7 @@ cd herdr-claude-pane-refresh
 python3 pane_refresh.py                          # read-only preview
 python3 pane_refresh.py --apply --pane wA:p1      # one reviewed pane
 python3 pane_refresh.py --apply --exclude wA:p2 --last wA:p3
+python3 pane_refresh.py --apply --method exit --pane wA:p4   # build without /restart
 ~~~
 
 ![Illustrated herdr demo. A restart request clears warnings in eligible Claude panes while the active pane stays on its task.](docs/pane-refresh-demo.gif)
@@ -23,15 +24,16 @@ The GIF uses sample panes to illustrate the agent workflow. The commands above r
 
 Replace the example coordinates with values from the preview. Repeat --pane, --exclude, or --last to select multiple panes. An unscoped --apply acts on the current preview's candidates. The tool reports protected command and messaging panes immediately before processing them at the end. Use --exclude to keep a pane out of a run.
 
-The preview reports update failures and pending restarts separately, alongside clear and unreadable footers. Each row shows the pane's activity, update notice and selection reason. If either update notice remains after resume, inspect the installation with `claude doctor`.
+The preview first prints the installed version from `claude --version`. It reports update failures, pending restarts and outdated panes separately, alongside clear and unreadable footers. A pane is outdated when its running version, read from the foreground process name, is older than the installed one even though no notice is visible. Each row shows the pane's activity, update notice and selection reason. If either update notice remains after resume, inspect the installation with `claude doctor`.
 
 ## What the tool verifies
 
 - It reads visible screens in a bounded pool of eight workers. Pane and terminal IDs drive selection, regardless of labels, tabs or workspaces. Conversation text alone cannot match the footer. A scrolled-up screen is classified as unknown.
-- It skips the controlling pane, focused panes, visible drafts, working or blocked agents and ambiguous launches. Apply rechecks the exact terminal, session ID, title, working folder and foreground process before sending /exit.
-- The same UUID must identify a unique local transcript. Its project folder, recorded title and working-folder history must agree with the pane. A tool's last working directory can differ from the launch folder, so the last JSONL record alone is insufficient. An unreadable or changing transcript is a reason to skip.
-- herdr queues /exit and Enter together. Before resuming, the tool checks for the same shell, an empty prompt and Claude's exit receipt with the exact resume ID. It verifies the resumed ID and visible footer before moving to the next pane. Apply runs use a per-user advisory lock.
-- The tool writes no update or user settings and does not remove update records. A persisted update failure blocks apply. It also skips custom Claude flags, unsupported shells and ambiguous foreground-group processes.
+- It skips the controlling pane, focused panes, visible drafts, working or blocked agents and ambiguous launches. Apply rechecks the pane, session ID and footer immediately before sending input.
+- `/restart` mode succeeds only when the same session returns ready on the installed version with no update notice. `Unknown command: /restart` and the Claude settings warning dialog are reported without sending more input. Launch flags are kept, so custom flags are allowed.
+- The `exit` method rechecks the exact terminal, title, working folder and foreground process before sending /exit. The same UUID must identify a unique local transcript. Its project folder, recorded title and working-folder history must agree with the pane. A tool's last working directory can differ from the launch folder, so the last JSONL record alone is insufficient. An unreadable or changing transcript is a reason to skip.
+- herdr queues the command and Enter together. Before resuming, the tool checks for the same shell, an empty prompt and Claude's exit receipt with the exact resume ID. It verifies the resumed ID and visible footer before moving to the next pane. Apply runs use a per-user advisory lock.
+- The tool writes no update or user settings and does not remove update records. A persisted update failure blocks apply. The `exit` method also skips custom Claude flags, unsupported shells and ambiguous foreground-group processes.
 
 The parallel read phase is inexpensive. Serial resume limits the interruption to one pane and makes it possible to verify the shell and the resumed conversation before the next exit. A whole-server restart and parallel pane exits have a wider failure scope. herdr does not provide an atomic focus-and-input check, so avoid typing in panes included in an apply run. A check can miss a focus change that happens immediately before input is sent.
 
@@ -59,7 +61,7 @@ A fleet-wide run on 2026-12-06 covered every pane on a macOS Herdr server (Claud
 - Codex panes resumed with `codex resume <ID>` plus their original flags.
 - Antigravity CLI panes resumed with `agy --conversation=<ID>`.
 
-The [agent update notes](skills/herdr-workspace-operations/references/agent-update.md) record the procedure, timings and skip rules. `pane_refresh.py` still automates only the Claude `/exit` and resume path.
+The [agent update notes](skills/herdr-workspace-operations/references/agent-update.md) record the procedure, timings and skip rules. `pane_refresh.py` automates the Claude part: `/restart` by default and `/exit` with resume through `--method exit`.
 
 ## Agent skills
 

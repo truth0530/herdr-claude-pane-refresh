@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Find Claude update notices in Herdr and optionally resume the same sessions."""
+"""Find Claude panes that need an update in Herdr and restart or resume the same sessions."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -23,6 +23,7 @@ SHELL_COUNT = re.compile(r"\b[1-9]\d*\s+shells?\b", re.I)
 EXIT_DIALOG = ("Background work is running", "Exit and stop tasks",
                "Move to background and exit", "Esc to cancel")
 SHELL_PROMPT = re.compile(r"^\s*[^%$❯]*[%$❯]\s*$")
+VERSION = re.compile(r"\d+\.\d+\.\d+")
 SESSION = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 READY = {"idle", "done"}
 PROTECTED_LABEL = re.compile(r"\b(command|coordination|kakao|katok)\b|지휘|커맨드|카톡|총괄", re.I)
@@ -30,6 +31,7 @@ RESULT_LABELS = {
     "skipped": "종료 전 제외",
     "cancelled": "종료 요청 후 취소",
     "success": "재개 검증 완료",
+    "restarted": "재시작 검증 완료",
     "failed": "확인 필요",
 }
 
@@ -123,6 +125,34 @@ class Herdr:
             return ""
 
 
+def installed_version():
+    try:
+        output = subprocess.run(("claude", "--version"), check=True, capture_output=True,
+                                text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    found = VERSION.search(output)
+    return found[0] if found else None
+
+
+def running_version(info):
+    # A native install runs the versioned binary, so the process name is the version.
+    group = info.get("foreground_process_group_id")
+    for process in info.get("foreground_processes", []):
+        if process.get("pid") == group and VERSION.fullmatch(process.get("name") or ""):
+            return process["name"]
+    return None
+
+
+def older(version, target):
+    return tuple(map(int, version.split("."))) < tuple(map(int, target.split(".")))
+
+
+def settings_warning(screen):
+    return ("Settings Warning" in screen and "Enter to confirm · Esc to cancel" in screen
+            and "1. Continue" in screen and "3. Exit and fix manually" in screen)
+
+
 def session_id(pane):
     identity = pane.get("agent_session") or {}
     value = identity.get("value")
@@ -153,7 +183,7 @@ def restart_pending(line):
     return message in RESTART_MESSAGES
 
 
-def inspect(herdr, pane, caller=None, excluded=()):
+def inspect(herdr, pane, caller=None, excluded=(), installed=None):
     pane_id = pane["pane_id"]
     if (pane.get("scroll") or {}).get("offset_from_bottom") != 0:
         return Reading(pane, "unknown", "live terminal footer not confirmed")
@@ -175,7 +205,14 @@ def inspect(herdr, pane, caller=None, excluded=()):
     else:
         if pos + 1 == len(lines):
             return Reading(pane, "unknown", "unrecognized input frame")
-        return Reading(pane, "absent", "no update notice")
+        # The notice can scroll away or never appear, so compare versions too.
+        try:
+            running = running_version(herdr.processes(pane_id)) if installed else None
+        except Guard:
+            running = None
+        if not running or not older(running, installed):
+            return Reading(pane, "absent", "no update notice")
+        update_status = "outdated"
     if pane.get("agent") != "claude" or pane.get("agent_status") not in READY:
         return Reading(pane, update_status, "Claude is not idle or done")
     if pane.get("focused") is not False or pane_id == caller:
@@ -204,10 +241,10 @@ def inspect(herdr, pane, caller=None, excluded=()):
     return Reading(pane, update_status, "candidate")
 
 
-def scan(herdr, caller=None, excluded=(), workers=8, scope=()):
+def scan(herdr, caller=None, excluded=(), workers=8, scope=(), installed=None):
     panes = [p for p in herdr.panes() if p.get("agent") == "claude"]
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        readings = list(pool.map(lambda p: inspect(herdr, p, caller, excluded), panes))
+        readings = list(pool.map(lambda p: inspect(herdr, p, caller, excluded, installed), panes))
     for row in readings:
         if scope and row.eligible and row.pane["pane_id"] not in scope:
             row.reason = "outside requested scope"
@@ -379,9 +416,7 @@ def refresh(herdr, reading, config_dir, caller=None, timeout=20):
             if pane.get("terminal_id") != original.get("terminal_id"):
                 raise Guard("terminal identity changed during resume")
             if pane.get("agent") == "claude" and pane.get("agent_status") == "blocked":
-                screen = herdr.screen(pane_id, "recent-unwrapped")
-                if ("Settings Warning" in screen and "Enter to confirm · Esc to cancel" in screen
-                        and "1. Continue" in screen and "3. Exit and fix manually" in screen):
+                if settings_warning(herdr.screen(pane_id, "recent-unwrapped")):
                     raise Guard("resume paused at a Claude settings warning")
             return (session_id(pane) == sid and pane.get("foreground_cwd") == raw_cwd
                     and pane.get("agent_status") in READY
@@ -429,10 +464,60 @@ def refresh(herdr, reading, config_dir, caller=None, timeout=20):
         return "failed", f"after exit: {error}"
 
 
+def restart(herdr, reading, caller=None, installed=None, timeout=30):
+    """Apply an installed update with /restart, which keeps the process, session and flags."""
+    original = reading.pane
+    pane_id = original["pane_id"]
+    sid = session_id(original)
+    terminal = original.get("terminal_id")
+    if not sid or not terminal:
+        raise Guard("missing terminal identity or session ID")
+    references = [p for p in herdr.panes() if session_id(p) == sid]
+    if len(references) != 1 or references[0]["pane_id"] != pane_id:
+        raise Guard("session is duplicated or moved")
+    checked = inspect(herdr, herdr.pane(pane_id), caller, installed=installed)
+    if not checked.eligible:
+        raise Guard(f"final check: {checked.reason}")
+    if checked.pane.get("terminal_id") != terminal or session_id(checked.pane) != sid:
+        raise Guard("final check: pane identity changed")
+
+    # One Herdr call sends the command and Enter. Nothing is resent.
+    try:
+        herdr.run(pane_id, "/restart")
+    except Guard as error:
+        return "failed", f"restart delivery uncertain: {error}"
+
+    def restarted():
+        pane = herdr.pane(pane_id)
+        if pane.get("terminal_id") != terminal:
+            raise Guard("terminal identity changed during restart")
+        tail = [line.strip() for line in herdr.screen(pane_id).splitlines() if line.strip()][-12:]
+        if any(line.startswith("Unknown command: /restart") for line in tail):
+            raise Guard("this Claude build has no /restart; rerun with --method exit")
+        if pane.get("agent_status") == "blocked" and settings_warning("\n".join(tail)):
+            raise Guard("restarted; paused at a Claude settings warning (default is Continue)")
+        if session_id(pane) != sid or pane.get("agent_status") not in READY:
+            return False
+        if installed and running_version(herdr.processes(pane_id)) != installed:
+            return False
+        return inspect(herdr, pane, caller).warning not in {"unknown", "restart-pending"}
+
+    try:
+        if not wait_until(restarted, timeout):
+            return "failed", "restart sent; same ready session on the new build not confirmed"
+        result = inspect(herdr, herdr.pane(pane_id), caller, installed=installed)
+    except Guard as error:
+        return "failed", f"after restart: {error}"
+    if result.warning != "absent":
+        return "failed", "same session restarted; update notice remains or is unreadable"
+    return "restarted", f"same session restarted on {installed}" if installed else "same session restarted"
+
+
 def show(readings, elapsed):
     print(f"Claude panes {len(readings)} | working {sum(r.pane.get('agent_status') == 'working' for r in readings)}"
           f" | warning {sum(r.warning == 'present' for r in readings)}"
           f" | restart pending {sum(r.warning == 'restart-pending' for r in readings)}"
+          f" | outdated {sum(r.warning == 'outdated' for r in readings)}"
           f" | clear {sum(r.warning == 'absent' for r in readings)}"
           f" | unknown {sum(r.warning == 'unknown' for r in readings)}"
           f" | candidates {sum(r.eligible for r in readings)} | {elapsed:.3f} s", flush=True)
@@ -446,7 +531,9 @@ def report_result(pane_id, status, detail):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--apply", action="store_true", help="resume eligible panes after showing the preview")
+    parser.add_argument("--apply", action="store_true", help="update eligible panes after showing the preview")
+    parser.add_argument("--method", choices=("restart", "exit"), default="restart",
+                        help="restart: /restart in place (default); exit: /exit then claude --resume, for builds without /restart")
     parser.add_argument("--pane", action="append", default=[], help="limit apply to this pane; repeatable")
     parser.add_argument("--exclude", action="append", default=[], help="skip this pane; repeatable")
     parser.add_argument("--last", action="append", default=[], help="treat this pane as protected; repeatable")
@@ -455,7 +542,7 @@ def main():
         parser.error("run inside a local Herdr session")
     if args.apply and sys.platform not in {"darwin", "linux"}:
         parser.error("apply supports macOS and Linux")
-    if args.apply and os.environ.get("CLAUDE_CONFIG_DIR"):
+    if args.apply and args.method == "exit" and os.environ.get("CLAUDE_CONFIG_DIR"):
         parser.error("apply requires the default Claude configuration directory")
     caller = os.environ.get("HERDR_PANE_ID")
     if args.apply and not caller:
@@ -464,7 +551,9 @@ def main():
     config_dir = Path.home() / ".claude"
     try:
         start = time.monotonic()
-        readings = scan(herdr, caller, args.exclude, scope=args.pane)
+        installed = installed_version()
+        print(f"Installed Claude {installed or 'unknown (update notices only)'}", flush=True)
+        readings = scan(herdr, caller, args.exclude, scope=args.pane, installed=installed)
         show(readings, time.monotonic() - start)
         if not args.apply:
             return 0
@@ -489,7 +578,10 @@ def main():
                 if protected(row):
                     print(f"{pane_id}: about to process protected pane", flush=True)
                 try:
-                    status, detail = refresh(herdr, row, config_dir, caller)
+                    if args.method == "restart":
+                        status, detail = restart(herdr, row, caller, installed)
+                    else:
+                        status, detail = refresh(herdr, row, config_dir, caller)
                 except Guard as error:
                     status, detail = "skipped", str(error)
                 report_result(pane_id, status, detail)

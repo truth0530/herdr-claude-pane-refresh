@@ -24,7 +24,7 @@ The GIF uses sample panes to illustrate the agent workflow. The commands above r
 
 Replace the example coordinates with values from the preview. Repeat --pane, --exclude, or --last to select multiple panes. An unscoped --apply acts on the current preview's candidates. The tool reports protected command and messaging panes immediately before processing them at the end. Use --exclude to keep a pane out of a run.
 
-The preview first prints the installed version from `claude --version`. It reports update failures, pending restarts and outdated panes separately, alongside clear and unreadable footers. A pane is outdated when its running version, read from the foreground process name, is older than the installed one even though no notice is visible. Each row shows the pane's activity, update notice and selection reason. If either update notice remains after resume, inspect the installation with `claude doctor`.
+The preview first prints the installed version from `claude --version`. It reports update failures, pending restarts and outdated panes separately, alongside clear and unreadable footers. A pane is outdated when its running version, read from the foreground process name, is older than the installed one even though no notice is visible. Each row ends with the running version, and the summary counts every older build, including panes whose screen is too small to check. A pane already on the installed version is not restarted even if it shows a failed-update notice, because restarting the same build cannot fix the install; check it with `claude doctor`. Each row shows the pane's activity, update notice and selection reason. If either update notice remains after resume, inspect the installation with `claude doctor`.
 
 ## What the tool verifies
 

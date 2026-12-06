@@ -166,6 +166,7 @@ class Reading:
     pane: dict
     warning: str
     reason: str
+    version: str = ""
 
     @property
     def eligible(self):
@@ -183,8 +184,17 @@ def restart_pending(line):
     return message in RESTART_MESSAGES
 
 
-def inspect(herdr, pane, caller=None, excluded=(), installed=None):
+def pane_version(herdr, pane_id):
+    try:
+        return running_version(herdr.processes(pane_id))
+    except Guard:
+        return None
+
+
+def inspect(herdr, pane, caller=None, excluded=(), installed=None, running=None):
     pane_id = pane["pane_id"]
+    if installed and running is None:
+        running = pane_version(herdr, pane_id)
     if (pane.get("scroll") or {}).get("offset_from_bottom") != 0:
         return Reading(pane, "unknown", "live terminal footer not confirmed")
     try:
@@ -206,13 +216,12 @@ def inspect(herdr, pane, caller=None, excluded=(), installed=None):
         if pos + 1 == len(lines):
             return Reading(pane, "unknown", "unrecognized input frame")
         # The notice can scroll away or never appear, so compare versions too.
-        try:
-            running = running_version(herdr.processes(pane_id)) if installed else None
-        except Guard:
-            running = None
-        if not running or not older(running, installed):
+        if not installed or not running or not older(running, installed):
             return Reading(pane, "absent", "no update notice")
         update_status = "outdated"
+    if installed and running and not older(running, installed):
+        # Restarting the same build cannot clear a failed install.
+        return Reading(pane, update_status, "already on the installed version; check claude doctor")
     if pane.get("agent") != "claude" or pane.get("agent_status") not in READY:
         return Reading(pane, update_status, "Claude is not idle or done")
     if pane.get("focused") is not False or pane_id == caller:
@@ -243,8 +252,14 @@ def inspect(herdr, pane, caller=None, excluded=(), installed=None):
 
 def scan(herdr, caller=None, excluded=(), workers=8, scope=(), installed=None):
     panes = [p for p in herdr.panes() if p.get("agent") == "claude"]
+    def read(p):
+        running = pane_version(herdr, p["pane_id"]) if installed else None
+        row = inspect(herdr, p, caller, excluded, installed, running or "")
+        row.version = running or ""
+        return row
+
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        readings = list(pool.map(lambda p: inspect(herdr, p, caller, excluded, installed), panes))
+        readings = list(pool.map(read, panes))
     for row in readings:
         if scope and row.eligible and row.pane["pane_id"] not in scope:
             row.reason = "outside requested scope"
@@ -513,16 +528,18 @@ def restart(herdr, reading, caller=None, installed=None, timeout=30):
     return "restarted", f"same session restarted on {installed}" if installed else "same session restarted"
 
 
-def show(readings, elapsed):
+def show(readings, elapsed, installed=None):
     print(f"Claude panes {len(readings)} | working {sum(r.pane.get('agent_status') == 'working' for r in readings)}"
           f" | warning {sum(r.warning == 'present' for r in readings)}"
           f" | restart pending {sum(r.warning == 'restart-pending' for r in readings)}"
           f" | outdated {sum(r.warning == 'outdated' for r in readings)}"
+          f" | older build {sum(bool(installed and r.version and older(r.version, installed)) for r in readings)}"
           f" | clear {sum(r.warning == 'absent' for r in readings)}"
           f" | unknown {sum(r.warning == 'unknown' for r in readings)}"
           f" | candidates {sum(r.eligible for r in readings)} | {elapsed:.3f} s", flush=True)
     for row in readings:
-        print(f"{row.pane['pane_id']}\t{row.pane.get('agent_status', 'unknown')}\t{row.warning}\t{row.reason}", flush=True)
+        print(f"{row.pane['pane_id']}\t{row.pane.get('agent_status', 'unknown')}\t{row.warning}\t{row.reason}"
+              f"\t{row.version or '-'}", flush=True)
 
 
 def report_result(pane_id, status, detail):
@@ -554,7 +571,7 @@ def main():
         installed = installed_version()
         print(f"Installed Claude {installed or 'unknown (update notices only)'}", flush=True)
         readings = scan(herdr, caller, args.exclude, scope=args.pane, installed=installed)
-        show(readings, time.monotonic() - start)
+        show(readings, time.monotonic() - start, installed)
         if not args.apply:
             return 0
         for row in readings:

@@ -83,6 +83,19 @@ class RestartTests(unittest.TestCase):
         row = scan(self.herdr, installed=NEW)[0]
         self.assertEqual(restart(self.herdr, row, installed=NEW, timeout=0.2)[0], "failed")
 
+    def test_failed_notice_on_installed_version_is_not_restarted(self):
+        self.herdr.versions[self.pane["pane_id"]] = NEW
+        self.herdr.screens[self.pane["pane_id"]] = "  ✘ Auto-update failed · Run claude doctor\n" + CLEAR
+        row = scan(self.herdr, installed=NEW)[0]
+        self.assertEqual(row.warning, "present")
+        self.assertFalse(row.eligible)
+        self.assertIn("installed version", row.reason)
+
+    def test_unreadable_pane_still_reports_its_version(self):
+        self.herdr.screens[self.pane["pane_id"]] = "small\n"
+        row = scan(self.herdr, installed=NEW)[0]
+        self.assertEqual((row.warning, row.version), ("unknown", OLD))
+
     def test_draft_or_focus_change_stops_before_restart(self):
         row = scan(self.herdr, installed=NEW)[0]
         self.herdr.data["wA:p1"]["focused"] = True

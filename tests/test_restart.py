@@ -5,7 +5,7 @@ from pane_refresh import inspect, restart, scan
 from test_refresh import CLEAR, FakeHerdr, RESTART_FOOTER, pane
 
 OLD, NEW = "2.1.334", "2.1.337"
-SETTINGS = ("Settings Warning\n  Malformed rule skipped\n  ❯ 1. Continue\n    2. Fix with Claude\n"
+SETTINGS = ("Settings Warning\n  Malformed rule skipped\n" + "  rule detail line\n" * 12 + "  ❯ 1. Continue\n    2. Fix with Claude\n"
             "    3. Exit and fix manually\n  Enter to confirm · Esc to cancel\n")
 
 

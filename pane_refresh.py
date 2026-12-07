@@ -506,10 +506,11 @@ def restart(herdr, reading, caller=None, installed=None, timeout=30):
         pane = herdr.pane(pane_id)
         if pane.get("terminal_id") != terminal:
             raise Guard("terminal identity changed during restart")
-        tail = [line.strip() for line in herdr.screen(pane_id).splitlines() if line.strip()][-12:]
+        lines = [line.strip() for line in herdr.screen(pane_id).splitlines() if line.strip()]
+        tail = lines[-12:]
         if any(line.startswith("Unknown command: /restart") for line in tail):
             raise Guard("this Claude build has no /restart; rerun with --method exit")
-        if pane.get("agent_status") == "blocked" and settings_warning("\n".join(tail)):
+        if pane.get("agent_status") == "blocked" and settings_warning("\n".join(lines)):
             raise Guard("restarted; paused at a Claude settings warning (default is Continue)")
         if session_id(pane) != sid or pane.get("agent_status") not in READY:
             return False
